@@ -5,3 +5,4 @@ data/source_data/*/*
 __pycache__/
 docs/
 visuals/
+.vscode/
