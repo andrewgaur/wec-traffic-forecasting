@@ -53,6 +53,7 @@ def attach_target_laps(origins, race_data):
 
     return eval_origins
 
+
 def calc_prediction_errors(eval_origins):
 
     results = eval_origins.copy()
@@ -71,6 +72,7 @@ def calc_prediction_errors(eval_origins):
     )
 
     return results
+
 
 def result_summary(results):
     scored = results.loc[results["SCORABLE"]]
@@ -160,7 +162,7 @@ def main():
 
     (
         print(
-            "Usage: python load_data.py <path_to_csv> <race_id>\nUsing default Race ID 'Le_Mans_2026'\n"
+            "Usage: python eval_pace.py <path_to_csv> <race_id>\nUsing default Race ID 'Le_Mans_2026'\n"
             f"Using default CSV Path [{default_path}]\n"
         )
         if len(sys.argv) < 3
@@ -175,7 +177,7 @@ def main():
 
     """ DATA ANALYSIS """
 
-    origins, _, _ = build_records(race_data)
+    origins, _, _, = build_records(race_data)
     eval_origins = attach_target_laps(origins, race_data)
     eval_origins = calc_prediction_errors(eval_origins)
     eval_origins = label_target_cond(eval_origins)
@@ -185,6 +187,7 @@ def main():
     )
 
 
+    """
     print("\nTESTING: Origins header with attached target data:")
     #print(eval_origins.head())
 
@@ -206,7 +209,10 @@ def main():
         ]
     
     print(sample)
+    """
 
+
+    """TESTING RESULT SUMMARIES (DATA: MAE, COVERAGE, ETC)"""
 
     print("\nTESTING: Result summaries, targets passing event checks:\n")
 
@@ -249,9 +255,8 @@ def main():
     print("\nTESTING: 10 Largest absolute error values:")
     print(largest_error[col2].to_string(index=False))
 
-    """ Examination for one large error """
+    """ EXAMINE ONE LARGE LAP TIME ERROR """
 
-"""
     example = largest_error.iloc[0]
     car = example["NUMBER"]
     target_lap = example["TARGET_LAP_NUMBER"]
@@ -259,7 +264,7 @@ def main():
     nearby_laps = race_data.loc[
         race_data["NUMBER"].eq(car)
         & race_data["LAP_NUMBER"].between(
-            target_lap - 3,
+            target_lap - 4,
             target_lap + 2
         ),
         [
@@ -270,12 +275,15 @@ def main():
             "FLAG_AT_FL",
             "CROSSING_FINISH_LINE_IN_PIT",
             "PIT_TIME",
+            "S1_SECONDS",
+            "S2_SECONDS",
+            "S3_SECONDS",
         ],
     ].sort_values("LAP_NUMBER")
 
     print(f"\nTESTING: Large Error - Nearby laps around lap {target_lap} of car {car}:")
     print(nearby_laps.to_string(index=False))
-"""
+
 
 if __name__ == "__main__":
 
@@ -283,5 +291,4 @@ if __name__ == "__main__":
     main()
     end = time.perf_counter()
 
-    runtime = end - start
-    print(f"Runtime: {runtime:.4f} seconds")
+    print(f"Runtime: {end-start:.4f} seconds")
