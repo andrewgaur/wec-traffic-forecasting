@@ -26,7 +26,7 @@ default_path = csv_files[0]
 # record building function moved from `load_data.py`, first script should just load and clean data.
 
 
-def build_records(clean_df: pd.DataFrame):
+def build_records(clean_df: pd.DataFrame, return_gt_diagnostics: bool = False):
     r"""
     takes input `clean_df` of type pd.DataFrame. meant to be the cleaned df that is
     output from `clean_lap_records()`.
@@ -56,13 +56,23 @@ def build_records(clean_df: pd.DataFrame):
 
     elapsed_sort = clean_df.sort_values(["ELAPSED_SEC"])
 
+    # mark lap times that overlap with full course yellow flags
+    # (FCY usually means full course yellow, though I haven't found explicit definitions for the race data abbreviations)
+    observed_fcy_times = []
+
     history = {}
+
+    gt_numbers = []
+    gt_diagnostic_records = []
 
     for row in range(len(elapsed_sort)):
 
         current = elapsed_sort.iloc[row]
         car_number = current["NUMBER"]
         lap_number = current["LAP_NUMBER"]
+        car_class = current["CLASS"]
+        if car_class == "LMGT3" and car_number not in gt_numbers:
+            gt_numbers.append(car_number)
 
         lap_history_data = {
             "LAP_NUMBER": lap_number,
@@ -86,6 +96,18 @@ def build_records(clean_df: pd.DataFrame):
         prev = state.get(car_number)
         state[car_number] = current
 
+
+        # add lap times with FCY flags to the observed_fcy_times list
+        if current["FLAG_AT_FL"] == "FCY":
+            observed_fcy_times.append(current["ELAPSED_SEC"])
+
+        # check if current lap overlaps with saved FCY time
+
+        overlaps_observed_fcy = lap_overlaps_observed_fcy(
+            current,
+            observed_fcy_times
+        )
+
         # append car pace to pace_history dict
         # if car is already in pace dictionary, then it has previous data, which should be input
         # into update_pace_history. else, there is no history, so this lap is the first lap in
@@ -94,13 +116,13 @@ def build_records(clean_df: pd.DataFrame):
         if car_number in pace_history.keys():
 
             current_history = pace_history[car_number]
-            new_history = update_pace_history(current, prev, current_history)
+            new_history = update_pace_history(current, prev, current_history, overlaps_observed_fcy)
 
             pace_history[car_number] = new_history
 
         elif car_number not in pace_history.keys():
 
-            new_history = update_pace_history(current, prev, None)
+            new_history = update_pace_history(current, prev, None, overlaps_observed_fcy)
 
             pace_history[car_number] = new_history
 
@@ -121,6 +143,7 @@ def build_records(clean_df: pd.DataFrame):
             for record in pace_history[car_number][-5:]
         )
 
+
         if current["CLASS"] == "HYPERCAR":
 
             if any(
@@ -130,6 +153,89 @@ def build_records(clean_df: pd.DataFrame):
                 raise ValueError(
                     "observation['ELAPSED_SEC'] is greater than current['ELAPSED_SEC']"
                 )
+
+            hyp_pace = med_pace_baseline if med_pace_baseline is not None else None
+
+            gt_crossing_diff = {
+                number: current["ELAPSED_SEC"] - series["ELAPSED_SEC"] for number, series in state.items() if number in gt_numbers
+            }
+
+            gt_lap_time_diffs = {}
+            catch_time = {}
+
+            if hyp_pace is not None:
+                for car in gt_numbers:
+                    gt_pace = calc_pace_baseline(pace_history[car])
+
+                    if gt_pace is None:
+                        continue
+
+                    observation_age = gt_crossing_diff[car]
+
+                    if observation_age <= 0 or observation_age >= gt_pace:
+                        continue
+
+                    gt_lap_time_diffs[car] = gt_pace - hyp_pace
+
+
+
+                    if gt_pace > hyp_pace:
+                        catch_time[car] = (
+                            observation_age
+                            / gt_pace
+                            / (1/hyp_pace - 1/gt_pace) # difference in pace in laps/second
+                        )
+                        """
+                        the observation age (difference between finish line crossing times) divided by the GT pace gives the number of laps completed by GT car in that time
+                        (basically how far the GT car is into the lap by the time the hypercar crosses the finish line). Then to find the seconds until the hypercar catches the GT car, you have
+                        to divide that lap distance by the pace difference in laps/second since gt_distance_ahead ( in laps ) / catching_speed ( in laps/second ) is the same as
+                        gt_distance_ahead (laps) * (1/catching_speed) (seconds/lap), cancelling the laps and leaving seconds until catch.
+                        """
+
+                    else:
+                        catch_time[car] = None
+
+            # dict, keyed by lmgt3 numbers, true or false depending on crossing
+            car_encounters = {}
+
+            for car in gt_lap_time_diffs.keys():
+                lap_time_diff = gt_lap_time_diffs[car]
+                observation_time_diff = gt_crossing_diff[car]
+
+                if lap_time_diff > 0 and lap_time_diff >= observation_time_diff > 0:
+                    car_encounters[car] = True
+                else:
+                    car_encounters[car] = False
+
+
+            # number of gt cars that have a lap time difference, which makes them eligible for a potential encounter
+            eligible_gt_cars = list(gt_lap_time_diffs)
+            eligible_gt_car_count = len(eligible_gt_cars)
+
+
+            if return_gt_diagnostics:
+                for car in gt_lap_time_diffs:
+                    gt_diagnostic_records.append({
+                        "RACE_ID": current["RACE_ID"],
+                        "HYPERCAR_NUMBER": car_number,
+                        "COMPLETED_LAP_NUMBER": lap_number,
+                        "ORIGIN_ELAPSED_SEC": current["ELAPSED_SEC"],
+                        "GT_CAR_NUMBER": car,
+                        "OBSERVATION_AGE": gt_crossing_diff[car],
+                        "GT_PACE": calc_pace_baseline(pace_history[car]),
+                        "HYPERCAR_PACE": hyp_pace,
+                        "PACE_DIFF": gt_lap_time_diffs[car],
+                        "CATCH_TIME": catch_time[car], # if GT_ENCOUNTER is True for a given car, the catch time must be less than or equal to the hypercar pace value
+                        "GT_ENCOUNTER": car_encounters[car],
+                    })
+
+
+            if car_encounters:
+                gt3_encounter = any(car_encounters.values())
+                gt3_num_encounters = sum(car_encounters.values())
+            else:
+                gt3_encounter = None
+                gt3_num_encounters = None
 
             available_laps_now = history[car_number]
             count_available_now = len(available_laps_now)
@@ -152,6 +258,10 @@ def build_records(clean_df: pd.DataFrame):
                     "PACE_CANDIDATE_COUNT": len(pace_history[car_number]),
                     "PACE_BASELINE_SEC": med_pace_baseline,
                     "PACE_SOURCE_LAPS": source_laps,
+                    "ELIGIBLE_GT_CARS": eligible_gt_cars,
+                    "ELIGIBLE_GT_CAR_COUNT": eligible_gt_car_count,
+                    "GT3_ENCOUNTER": gt3_encounter,
+                    "GT3_NUM_ENCOUNTERS": gt3_num_encounters,
                 }
             )
 
@@ -163,6 +273,9 @@ def build_records(clean_df: pd.DataFrame):
         """
 
     # print(f"STATE (007):\n{state["007"]}")
+    if return_gt_diagnostics:
+        return pd.DataFrame(origins), history, pace_history, pd.DataFrame(gt_diagnostic_records)
+
     return pd.DataFrame(origins), history, pace_history
 
 def lap_event_bools(lap):
@@ -255,7 +368,7 @@ def lap_decisions(lap_data):
     return lap_class
 
 
-def update_pace_history(current, previous, pace_laps):
+def update_pace_history(current, previous, pace_laps, overlaps_observed_fcy: bool):
     active_driver = int(current["DRIVER_NUMBER"])
     current_lap = int(current["LAP_NUMBER"])
     # car = current["NUMBER"]
@@ -276,8 +389,8 @@ def update_pace_history(current, previous, pace_laps):
 
     any_event = lap_event_bools(current)
 
-    if any(any_event):
-        # if there is any event, clear the pace history.
+    if any(any_event) or overlaps_observed_fcy:
+        # if there is any event or the lap overlaps with an observed FCY, clear the pace history.
         # clearing on any non-green flag is rather conservative, but can be changed later
         race_pace.clear()
 
@@ -316,11 +429,25 @@ def calc_pace_baseline(pace_laps, window_size = 5, minimum_laps = 3):
     return med_latest_time
 
 
+# fcy unpacking
+def lap_overlaps_observed_fcy(current, observed_fcy_times):
+    # observed fcy times is all the elapsed times when a full course yellow flag was active
+    # helper function evaluates if the current lap overlaps with any observed FCY times
+
+    end = current["ELAPSED_SEC"]
+    start = end - current["LAP_TIME_SEC"]
+
+    # if any fcy crossings occur during the lap, return True (flagging the lap as affected by FCY)
+    if any(start <= cross <= end for cross in observed_fcy_times):
+        return True
+    # otherwise just return False (as in, not affected by FCY)
+    return False
+
+
 def full_race_data(race_id, path):
     race_data = load_race_data(race_id, path)
     race_data = clean_lap_records(parse_duration_seconds(race_data))
     return race_data
-
 
 def main():
     """
@@ -363,7 +490,7 @@ def main():
     """
     not entirely sure but I think the idea of this is to compare splitting data BEFORE vs AFTER
     running build_records on the dataset. because running it before allows the potential for leakage,
-    but running it after guarentees that the origin only sees the selected data. if the full dataset
+    but running it after guarantees that the origin only sees the selected data. if the full dataset
     is run through build_records and returns the same origin as the limited dataset that is run through
     build_records, then there is no leakage.
     """
@@ -383,7 +510,8 @@ def main():
         race_data["ELAPSED_SEC"] <= cutoff_time
     ]
 
-    full_data_origin = build_records(full_data)[0]
+    full_data_origin, _, _, gt_diagnostics = build_records(full_data, return_gt_diagnostics = True)
+
     split_data_origin = build_records(split_data)[0]
 
     columns = [
@@ -403,6 +531,36 @@ def main():
         columns]}"
         )
 
+
+    """ Encounter Prediction Testing"""
+
+    encounter_test_columns = [
+        "NUMBER",
+        "COMPLETED_LAP_NUMBER",
+        "TARGET_LAP_NUMBER",
+        "PACE_BASELINE_SEC",
+        "ELIGIBLE_GT_CAR_COUNT",
+        "GT3_ENCOUNTER",
+        "GT3_NUM_ENCOUNTERS",
+    ]
+
+    print("\nEncounter Prediction Testing: Car 51 Lap 223:")
+    print(f"{full_data_origin.loc[
+        full_data_origin["COMPLETED_LAP_NUMBER"].eq(223) & full_data_origin["NUMBER"].eq("51"),
+        encounter_test_columns]}")
+
+    eligible_gt_cars = full_data_origin.loc[
+        full_data_origin["COMPLETED_LAP_NUMBER"].eq(223) & full_data_origin["NUMBER"].eq("51"),
+        "ELIGIBLE_GT_CARS"
+    ].items()
+
+    print(f"\nEligible GT Cars:\n{list(eligible_gt_cars)[0][1]}\n")
+
+    sample_diagnostics = gt_diagnostics.loc[
+        gt_diagnostics["HYPERCAR_NUMBER"].eq("51") & gt_diagnostics["COMPLETED_LAP_NUMBER"].eq(223)
+    ]
+
+    print(f"GT Diagnostics for Car 51 Lap 223:\n{sample_diagnostics.to_string(index=False)}\n")
 
 
     """ ORIGIN PACE BASELINE TESTING
